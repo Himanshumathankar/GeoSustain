@@ -1,0 +1,169 @@
+# GeoSustain Docker Compose Configuration
+# Production-ready multi-service deployment
+
+services:
+  # PostgreSQL with PostGIS
+  postgres:
+    image: postgis/postgis:15-3.3-alpine
+    container_name: geosustain-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-geosustain}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-geosustain_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-geosustain}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-geosustain} -d ${POSTGRES_DB:-geosustain}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # Redis for caching and Celery broker
+  redis:
+    image: redis:7-alpine
+    container_name: geosustain-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # FastAPI Backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: geosustain-backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-geosustain}:${POSTGRES_PASSWORD:-geosustain_secret}@postgres:5432/${POSTGRES_DB:-geosustain}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-your-super-secret-key-change-in-production}
+      ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: 30
+      REFRESH_TOKEN_EXPIRE_DAYS: 7
+      GOOGLE_EARTH_ENGINE_PROJECT: ${GEE_PROJECT:-your-gee-project}
+      GOOGLE_EARTH_ENGINE_CREDENTIALS: ${GEE_CREDENTIALS:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost:80}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+    volumes:
+      - ./backend/app:/app/app:ro
+      - gee_credentials:/app/credentials:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # Celery Worker
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: geosustain-celery-worker
+    command: celery -A app.tasks.celery_app worker --loglevel=info --concurrency=4
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-geosustain}:${POSTGRES_PASSWORD:-geosustain_secret}@postgres:5432/${POSTGRES_DB:-geosustain}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-your-super-secret-key-change-in-production}
+      GOOGLE_EARTH_ENGINE_PROJECT: ${GEE_PROJECT:-your-gee-project}
+      GOOGLE_EARTH_ENGINE_CREDENTIALS: ${GEE_CREDENTIALS:-}
+    volumes:
+      - ./backend/app:/app/app:ro
+      - gee_credentials:/app/credentials:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # Celery Beat Scheduler
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: geosustain-celery-beat
+    command: celery -A app.tasks.celery_app beat --loglevel=info
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-geosustain}:${POSTGRES_PASSWORD:-geosustain_secret}@postgres:5432/${POSTGRES_DB:-geosustain}
+      REDIS_URL: redis://redis:6379/0
+      SECRET_KEY: ${SECRET_KEY:-your-super-secret-key-change-in-production}
+    volumes:
+      - ./backend/app:/app/app:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # React Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: geosustain-frontend
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    networks:
+      - geosustain-network
+    restart: unless-stopped
+
+  # Flower - Celery monitoring (optional)
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: geosustain-flower
+    command: celery -A app.tasks.celery_app flower --port=5555
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - celery-worker
+    networks:
+      - geosustain-network
+    profiles:
+      - monitoring
+    restart: unless-stopped
+
+networks:
+  geosustain-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  gee_credentials:
